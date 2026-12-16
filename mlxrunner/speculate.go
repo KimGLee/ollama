@@ -36,6 +36,17 @@ type draftSession interface {
 	close()
 }
 
+// aheadSession is a draft session that can propose the next round behind the
+// verification that decides its context, before the host reads the outcome.
+type aheadSession interface {
+	// proposeAhead queues the proposal for n drafts and returns the arrays to
+	// evaluate, or nil when the next round drafts the usual way. accepted,
+	// residual and bonus are the verification's unread outcome.
+	proposeAhead(features, accepted, residual, bonus *mlx.Array, position, n int, cut bool) []*mlx.Array
+	// holdAhead keeps the proposal past the verification that built it.
+	holdAhead()
+}
+
 // speculation is the persistent speculative-decoding subsystem of a Runner —
 // one per cache slot, holding everything that outlives a request: the draft
 // model, the target-cache partition, and the depth state learned across
@@ -277,6 +288,18 @@ func (s *speculationSession) endRound(drafted, accepted, observed int) {
 	s.limit = s.depth.next()
 }
 
+// aheadDrafts is how many drafts the round after one of drafts proposes
+// whatever it accepts, with remaining output budget before it, or 0 when that
+// is not known yet: an adaptive depth moves with the outcome, and a round
+// near the budget drafts fewer. The round emits at most drafts+1 tokens and
+// the next drafts one below what is left.
+func (s *speculationSession) aheadDrafts(remaining, drafts int) int {
+	if !s.fixedDepth || remaining-drafts-2 < s.limit {
+		return 0
+	}
+	return s.limit
+}
+
 func (s *speculationSession) recordRound(drafted, accepted int) {
 	s.stats.maxDraft = max(s.stats.maxDraft, drafted)
 	s.stats.recordRound(drafted)
@@ -366,7 +389,7 @@ func (st *speculativeDecoder) next(remaining int) ([]sampler.Result, error) {
 		if candidates == nil {
 			results, err = st.park(remaining)
 		} else {
-			results, accepted, observed, err = st.s.accept(&st.position, st.current, candidates, st.grammar)
+			results, accepted, observed, err = st.s.accept(&st.position, st.current, candidates, st.grammar, remaining)
 		}
 		if err != nil {
 			return nil, err
@@ -475,6 +498,9 @@ type draftCandidates struct {
 	// proposal says nothing about them: a greedy proposal is a point mass.
 	// The confidence cut reads it in place of dist.Probs.
 	confidence *mlx.Array
+	// chosen, when set, is chosenProbsGraph built with the proposal, so the
+	// cut reads it without another launch.
+	chosen *mlx.Array
 }
 
 func (c *draftCandidates) Arrays() []*mlx.Array {
@@ -484,6 +510,9 @@ func (c *draftCandidates) Arrays() []*mlx.Array {
 	arrays := append([]*mlx.Array{c.tokens}, c.dist.Arrays()...)
 	if c.confidence != nil {
 		arrays = append(arrays, c.confidence)
+	}
+	if c.chosen != nil {
+		arrays = append(arrays, c.chosen)
 	}
 	return arrays
 }
@@ -546,9 +575,10 @@ func commitSpeculation(caches []cache.Cache, accepted, draftCount, before int) {
 // ends the run with no continuation. observed is the leading positions the
 // acceptance model learns from, capped at the EOS (a terminator, not a target
 // rejection). NumPredict is the decode loop's to enforce, so a token past the
-// budget is left for decode to drop, not cut here.
-func (s *speculationSession) accept(position *int, current sampler.Result, candidates *draftCandidates, g *grammar) (results []sampler.Result, accepted, observed int, err error) {
-	out := s.spec.r.acceptDrafts([]draftRound{{s, position, current, candidates, g}})[0]
+// budget is left for decode to drop, not cut here. remaining is the output
+// budget before the round.
+func (s *speculationSession) accept(position *int, current sampler.Result, candidates *draftCandidates, g *grammar, remaining int) (results []sampler.Result, accepted, observed int, err error) {
+	out := s.spec.r.acceptDrafts([]draftRound{{s, position, current, candidates, g}}, remaining)[0]
 	return out.results, out.accepted, out.observed, out.err
 }
 
@@ -589,7 +619,10 @@ func raggedVerify(rounds []draftRound) bool {
 	return distinct
 }
 
-func (r *Runner) acceptDrafts(rounds []draftRound) []draftOutcome {
+// remaining is the output budget of a request decoding alone, which may draft
+// its next block behind the verification, and 0 with company: the scheduler
+// drafts the requests together.
+func (r *Runner) acceptDrafts(rounds []draftRound, remaining int) []draftOutcome {
 	outcomes := make([]draftOutcome, len(rounds))
 	if len(rounds) == 0 {
 		return outcomes
@@ -702,7 +735,11 @@ func (r *Runner) acceptDrafts(rounds []draftRound) []draftOutcome {
 		input = mlx.Concatenate(ids, 0)
 	}
 	forward := &batch.Batch{InputIDs: input, SeqOffsets: offsets, SeqQueryLens: lengths, Layout: layout}
-	mlx.ScopedEval(func() []*mlx.Array {
+	// verifyArrays counts the leading arrays the acceptance reads when a
+	// proposal drafted behind them follows; ahead is its session.
+	verifyArrays := -1
+	var ahead aheadSession
+	evaluated := mlx.ScopedArrays(func() []*mlx.Array {
 		hidden, aux := r.Model.Forward(forward, layers)
 		auxHiddenSeq = aux
 		constrained, slots := false, make([]int, len(rounds))
@@ -748,8 +785,30 @@ func (r *Runner) acceptDrafts(rounds []draftRound) []draftOutcome {
 		if shared {
 			arrays = append(arrays, replay.State()...)
 		}
+		// A request decoding alone drafts its next block behind the
+		// verification, on the accepted count the host has not read yet, when
+		// the next round's draft count does not hang on it. The host waits
+		// only for the acceptance; the GPU runs the proposal meanwhile.
+		s := rounds[0].s
+		n := s.aheadDrafts(remaining, draftCount)
+		if d, ok := s.drafter.(aheadSession); ok && n > 0 && !shared && !packed && !verified[0].constrained && outcomes[0].err == nil {
+			mlx.AsyncEval(arrays...)
+			v := &verified[0]
+			if drafted := d.proposeAhead(aux, v.acceptedMask, v.residualTokens, v.bonusToken, int(offsets[0]), n, s.cutsDrafts()); len(drafted) > 0 {
+				mlx.AsyncEval(drafted...)
+				verifyArrays = len(arrays)
+				arrays = append(arrays, drafted...)
+				ahead = d
+			}
+		}
 		return arrays
 	})
+	if verifyArrays >= 0 {
+		mlx.Eval(evaluated[:verifyArrays]...)
+		ahead.holdAhead()
+	} else {
+		mlx.Eval(evaluated...)
+	}
 
 	for i, round := range rounds {
 		out, v := &outcomes[i], &verified[i]
